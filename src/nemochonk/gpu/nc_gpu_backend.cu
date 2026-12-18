@@ -18564,6 +18564,9 @@ class cuda_backend final : public backend {
                             }
                         }
                         est_cpu_us_per_pair_ = (any_iq_exp ? 650.0 : 280.0) / (double) std::max(1, moe_cpu_threads_);
+                        if (const char * fv = std::getenv("MAYA_NC_STAGE_FRAC"); fv && *fv) {
+                            stage_frac_ = std::min(1.0, std::atof(fv));
+                        }
                         prefill_stage_ok_ = true;
                     } else {
                         for (DevCtx & d : devs_) { d.stage_ready = false; }
@@ -18758,6 +18761,17 @@ class cuda_backend final : public backend {
                          (unsigned long long) flow_cpu_exps_,
                          (unsigned long long) flow_staged_exps_,
                          (unsigned long long) flow_skipped_exps_);
+            const PrefillMoeStats & ps = pf_stats_;
+            std::fprintf(stderr,
+                         "maya-nemochonk: prefill moe: steps=%llu toks=%llu batch_max=%d ram_exps=%llu staged_exps=%llu "
+                         "ram_pairs=%llu staged_pairs=%llu pack_wait_ms=%.0f cpu_ms=%.0f join_ms=%.0f stage_ms=%.0f "
+                         "bounce_ms=%.0f bank_wait_ms=%.0f est_cpu_us_pair=%.2f est_gpu_us_exp=%.1f est_head_us=%.0f\n",
+                         (unsigned long long) ps.steps, (unsigned long long) ps.toks, batch_max_,
+                         (unsigned long long) ps.ram_exps, (unsigned long long) ps.staged_exps,
+                         (unsigned long long) ps.ram_pairs, (unsigned long long) ps.staged_pairs,
+                         ps.pack_wait_us / 1e3, ps.cpu_us / 1e3, ps.join_us / 1e3, ps.stage_us / 1e3,
+                         ps.bounce_us / 1e3, ps.bank_wait_us / 1e3,
+                         est_cpu_us_per_pair_, est_gpu_us_per_exp_, est_prefill_head_us_);
         }
         if (!profile_out_path_.empty() && !exp_counts_.empty()) {
             const uint32_t nl = n_layer_ + (mtp_ ? 1u : 0u);
@@ -20487,6 +20501,7 @@ class cuda_backend final : public backend {
     double est_cpu_us_per_pair_ = 0.0;
     double est_gpu_us_per_exp_ = 0.0;
     double est_prefill_head_us_ = 12000.0;
+    double stage_frac_ = -1.0;  // MAYA_NC_STAGE_FRAC: fixed share of RAM experts streamed to the GPU (<0: cost model)
     int    est_cpu_samples_ = 0;
     int    est_gpu_samples_ = 0;
     int    est_head_samples_ = 0;
@@ -20495,6 +20510,15 @@ class cuda_backend final : public backend {
     std::string profile_out_path_;
     uint64_t ssd_lookups_ = 0, ssd_hits_ = 0;
     uint64_t flow_moe_calls_ = 0, flow_vram_exps_ = 0, flow_cpu_exps_ = 0, flow_staged_exps_ = 0, flow_skipped_exps_ = 0;
+    // Host-side timing of prefill MoE steps (T >= 128), printed with MAYA_NC_FLOW_STATS=1
+    struct PrefillMoeStats {
+        uint64_t steps = 0, toks = 0, ram_exps = 0, staged_exps = 0, ram_pairs = 0, staged_pairs = 0;
+        double   pack_wait_us = 0.0, cpu_us = 0.0, join_us = 0.0;
+        double   stage_us = 0.0, bounce_us = 0.0, bank_wait_us = 0.0;
+    } pf_stats_;
+    static double us_since(std::chrono::steady_clock::time_point t0) {
+        return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    }
     std::vector<int> layer_dev_;
     std::vector<int32_t> live_;
     std::vector<std::unique_ptr<SeqGpu>> seqs_;
@@ -23639,7 +23663,9 @@ class cuda_backend final : public backend {
 #if !defined(MAYA_USE_SYCL)
             if (prefill_early) { (void) cudaStreamQuery(st); }
 #endif
+            const auto tp0 = std::chrono::steady_clock::now();
             NCCK(cudaEventSynchronize(d.ev_pack));
+            if (T >= 128) { pf_stats_.pack_wait_us += us_since(tp0); }
 
             // 3. Bucket pairs into GPU-side (tier 0 VRAM + tier 2 staged SSD) vs CPU-side (tier 1 RAM) (zero heap allocs)
             if (moe_g_cnt_.size() < (size_t) n_exp_) {
@@ -23719,6 +23745,9 @@ class cuda_backend final : public backend {
                     }
                     if (t_gpu > t_cpu) { break; }
                 }
+                if (stage_frac_ >= 0.0) {
+                    best_k = (int) std::lround(stage_frac_ * (double) moe_ram_eids_.size());
+                }
                 if (best_k >= 2) {
                     n_stage_u = best_k;
                     moe_stage_off_.push_back(0);
@@ -23771,6 +23800,14 @@ class cuda_backend final : public backend {
             flow_staged_exps_ += (uint64_t) n_stage_u;
             const uint32_t picked_u = (uint32_t) (n_gpu_u + n_cpu_u + n_stage_u);
             if (picked_u < n_exp_) { flow_skipped_exps_ += (uint64_t) (n_exp_ - picked_u); }
+            if (T >= 128) {
+                ++pf_stats_.steps;
+                pf_stats_.toks         += (uint64_t) T;
+                pf_stats_.ram_exps     += (uint64_t) (n_cpu_u + n_stage_u);
+                pf_stats_.staged_exps  += (uint64_t) n_stage_u;
+                pf_stats_.ram_pairs    += (uint64_t) (c_tot + s_tot);
+                pf_stats_.staged_pairs += (uint64_t) s_tot;
+            }
 
             // 4. Prepare GPU buf_a + VRAM/SSD experts (w.latent & w.router_wts are persistent when cpu_moe_ is true)
             if (n_gpu_u > 0 || n_stage_u > 0) {
@@ -23944,8 +23981,11 @@ class cuda_backend final : public backend {
                     const int bc = std::min(DevCtx::kStageBatch, n_stage_u - b);
                     const int bank = (b / DevCtx::kStageBatch) & 1;
                     if (b >= DevCtx::kStageBanks * DevCtx::kStageBatch) {
+                        const auto tw0 = std::chrono::steady_clock::now();
                         NCCK(cudaEventSynchronize(d.ev_stage_done[bank]));
+                        pf_stats_.bank_wait_us += us_since(tw0);
                     }
+                    const auto tb0 = std::chrono::steady_clock::now();
                     auto copy_one = [&](int i) {
                         const int32_t rslot = moe_stage_rslots_[(size_t) (b + i)];
                         uint8_t * dst_up = h_stage_up_[bank] + (size_t) i * (size_t) l.up_stride;
@@ -23966,6 +24006,7 @@ class cuda_backend final : public backend {
                     } else {
                         for (int i = 0; i < bc; ++i) { copy_one(i); }
                     }
+                    pf_stats_.bounce_us += us_since(tb0);
                     const int base_p = moe_stage_off_[(size_t) b];
                     for (int i = 0; i < bc; ++i) { h_stage_meta_[bank][i] = i; }
                     for (int i = 0; i <= bc; ++i) { h_stage_meta_[bank][kOffPos + i] = moe_stage_off_[(size_t) (b + i)] - base_p; }
@@ -24103,6 +24144,7 @@ class cuda_backend final : public backend {
                 if (T >= 128 && prefill_stage_ok_ && c_tot >= 64) {
                     const double cpu_us = (double) std::chrono::duration_cast<std::chrono::microseconds>(
                                               std::chrono::steady_clock::now() - tc0).count();
+                    pf_stats_.cpu_us += cpu_us;
                     const double obs = cpu_us / (double) c_tot;
                     const double a   = (est_cpu_samples_ == 0) ? 1.0 : (est_cpu_samples_ <= 2 ? 0.5 : 0.25);
                     est_cpu_us_per_pair_ = (est_cpu_samples_ == 0 || est_cpu_us_per_pair_ <= 0.0)
@@ -24112,12 +24154,15 @@ class cuda_backend final : public backend {
             }
 #if !defined(MAYA_USE_SYCL)
             if (n_stage_u > 0) {
+                const auto tj0 = std::chrono::steady_clock::now();
                 if (stage_th.joinable()) {
                     stage_th.join();
                     if (stage_err) { std::rethrow_exception(stage_err); }
                 } else {
                     run_stage_feeder();
                 }
+                pf_stats_.join_us  += us_since(tj0);
+                pf_stats_.stage_us += gpu_stage_us;
                 if (gpu_stage_us > 100.0) {
                     const double obs = gpu_stage_us / (double) n_stage_u;
                     const double a   = (est_gpu_samples_ == 0) ? 1.0 : (est_gpu_samples_ <= 2 ? 0.5 : 0.25);
