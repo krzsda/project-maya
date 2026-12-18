@@ -14450,6 +14450,7 @@ struct LayerGpu {
     uint8_t * up_ram_parts[nc::kMaxNumaPools] = {};
     uint8_t * dn_ram_parts[nc::kMaxNumaPools] = {};
     int       ram_n_parts = 0;
+    bool      ram_pinned = false;  // both arenas are registered: prefill staging copies from them by DMA
     uint64_t  up_part_stride = 0, dn_part_stride = 0;
     uint32_t  n_vram = 0, n_ram = 0;
     uint32_t  layer_idx = 0;
@@ -16423,7 +16424,9 @@ class cuda_backend final : public backend {
 #ifdef _WIN32
                                     p = _aligned_malloc(sz, 64u);
 #else
-                                    if (posix_memalign(&p, 64u, sz) != 0) { p = nullptr; }
+                                    // Large arenas start on a huge page, so they can be registered for DMA
+                                    const size_t al = sz >= (2ull << 20) ? (size_t) (2ull << 20) : (size_t) 64u;
+                                    if (posix_memalign(&p, al, sz) != 0) { p = nullptr; }
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
                                     if (p && sz >= (2ull << 20)) { (void) madvise(p, sz, MADV_HUGEPAGE); }
 #endif
@@ -16472,6 +16475,9 @@ class cuda_backend final : public backend {
                                     l.dn_part_stride = dn_ps;
                                     l.up_ram_h = l.up_ram_parts[0];
                                     l.dn_ram_h = l.dn_ram_parts[0];
+                                    if (nh == 1 && !devs_[(size_t) l.di].integrated) {
+                                        l.ram_pinned = pin_ram_arenas(l.di, l.up_ram_h, ub, l.dn_ram_h, db);
+                                    }
                                     l.up_ram_d = nullptr;
                                     l.dn_ram_d = nullptr;
                                     ram_bytes_pinned += ub + db;
@@ -18765,12 +18771,13 @@ class cuda_backend final : public backend {
             std::fprintf(stderr,
                          "maya-nemochonk: prefill moe: steps=%llu toks=%llu batch_max=%d ram_exps=%llu staged_exps=%llu "
                          "ram_pairs=%llu staged_pairs=%llu pack_wait_ms=%.0f cpu_ms=%.0f join_ms=%.0f stage_ms=%.0f "
-                         "bounce_ms=%.0f bank_wait_ms=%.0f est_cpu_us_pair=%.2f est_gpu_us_exp=%.1f est_head_us=%.0f\n",
+                         "bounce_ms=%.0f bank_wait_ms=%.0f pinned_gib=%.1f pin_s=%.2f est_cpu_us_pair=%.2f est_gpu_us_exp=%.1f est_head_us=%.0f\n",
                          (unsigned long long) ps.steps, (unsigned long long) ps.toks, batch_max_,
                          (unsigned long long) ps.ram_exps, (unsigned long long) ps.staged_exps,
                          (unsigned long long) ps.ram_pairs, (unsigned long long) ps.staged_pairs,
                          ps.pack_wait_us / 1e3, ps.cpu_us / 1e3, ps.join_us / 1e3, ps.stage_us / 1e3,
                          ps.bounce_us / 1e3, ps.bank_wait_us / 1e3,
+                         (double) ram_pin_bytes_ / (double) (1ull << 30), ram_pin_s_,
                          est_cpu_us_per_pair_, est_gpu_us_per_exp_, est_prefill_head_us_);
         }
         if (!profile_out_path_.empty() && !exp_counts_.empty()) {
@@ -18911,6 +18918,8 @@ class cuda_backend final : public backend {
         }
         plain_ram_allocs_.clear();
 #endif
+        for (void * rp : host_registered_) { (void) cudaHostUnregister(rp); }
+        host_registered_.clear();
         for (void * pp : host_plain_allocs_) {
 #ifdef _WIN32
             if (pp) { _aligned_free(pp); }
@@ -20484,6 +20493,10 @@ class cuda_backend final : public backend {
     std::vector<const uint8_t *> moe_c_up_ptrs_[nc::kMaxNumaPools];
     std::vector<const uint8_t *> moe_c_dn_ptrs_[nc::kMaxNumaPools];
     std::vector<void *> host_plain_allocs_;
+    std::vector<void *> host_registered_;      // pinned ranges inside host_plain_allocs_
+    uint64_t ram_pin_bytes_ = 0;
+    double   ram_pin_s_ = 0.0;
+    bool     ram_pin_failed_ = false;
     int32_t * h_moe_ids_ = nullptr;
     float *   h_moe_wts_ = nullptr;
     float *   h_moe_lat_ = nullptr;
@@ -20540,6 +20553,40 @@ class cuda_backend final : public backend {
     int32_t next_rp_ = 0;
     std::vector<float> rows_;
     std::string name_;
+
+    // Registers one layer's filled RAM expert arenas so prefill staging can DMA from them without a bounce copy.
+    // MAYA_NC_RAM_PIN_GB caps the total (GiB, 0 = off). A refused range leaves that layer and all later ones unpinned.
+    bool pin_ram_arenas(int di, uint8_t * up, size_t up_b, uint8_t * dn, size_t dn_b) {
+#if defined(MAYA_USE_HIP)
+        const double cap_def = 40.0;
+#else
+        const double cap_def = 0.0;
+#endif
+        const char * cap_env = std::getenv("MAYA_NC_RAM_PIN_GB");
+        const double cap_gb  = (cap_env && *cap_env) ? std::max(0.0, std::atof(cap_env)) : cap_def;
+        const uint64_t cap   = (uint64_t) (cap_gb * (double) (1ull << 30));
+        static const bool stage_on = (env_flag("MAYA_NC_PREFILL_STAGE") != 0);
+        if (!stage_on || ram_pin_failed_ || ram_pin_bytes_ + up_b + dn_b > cap) { return false; }
+        const auto t0 = std::chrono::steady_clock::now();
+        cudaSetDevice(devs_[(size_t) di].runtime);
+        bool ok = cudaHostRegister(up, up_b, cudaHostRegisterPortable) == cudaSuccess;
+        if (ok && cudaHostRegister(dn, dn_b, cudaHostRegisterPortable) != cudaSuccess) {
+            (void) cudaHostUnregister(up);
+            ok = false;
+        }
+        ram_pin_s_ += us_since(t0) / 1e6;
+        if (!ok) {
+            (void) cudaGetLastError();
+            ram_pin_failed_ = true;
+            std::fprintf(stderr, "maya-nemochonk: pinning RAM experts stopped at %.1f GiB; the rest use the bounce copy\n",
+                         (double) ram_pin_bytes_ / (double) (1ull << 30));
+            return false;
+        }
+        host_registered_.push_back(up);
+        host_registered_.push_back(dn);
+        ram_pin_bytes_ += up_b + dn_b;
+        return true;
+    }
 
     void register_uma_direct_files(bool force_direct) {
         int reg_dev = -1;
@@ -23985,7 +24032,6 @@ class cuda_backend final : public backend {
                         NCCK(cudaEventSynchronize(d.ev_stage_done[bank]));
                         pf_stats_.bank_wait_us += us_since(tw0);
                     }
-                    const auto tb0 = std::chrono::steady_clock::now();
                     auto copy_one = [&](int i) {
                         const int32_t rslot = moe_stage_rslots_[(size_t) (b + i)];
                         uint8_t * dst_up = h_stage_up_[bank] + (size_t) i * (size_t) l.up_stride;
@@ -23999,23 +24045,36 @@ class cuda_backend final : public backend {
                                         (size_t) l.dn_part_stride);
                         }
                     };
-                    if (n_cpu_u == 0 && bc >= 2 && !moe_cpu_pool_ptrs_.empty() && moe_cpu_pool_ptrs_[0] != nullptr) {
-                        moe_cpu_pool_ptrs_[0]->parallel_for((int64_t) bc, [&](int64_t i0, int64_t i1) {
-                            for (int64_t i = i0; i < i1; ++i) { copy_one((int) i); }
-                        }, 1);
+                    if (l.ram_pinned) {
+                        for (int i = 0; i < bc; ++i) {
+                            const size_t rslot = (size_t) moe_stage_rslots_[(size_t) (b + i)];
+                            NCCK(cudaMemcpyAsync(d.stage_up_d[bank] + (size_t) i * (size_t) l.up_stride,
+                                                 l.up_ram_parts[0] + rslot * (size_t) l.up_stride, (size_t) l.up_stride,
+                                                 cudaMemcpyHostToDevice, d.copy_h2d_stream));
+                            NCCK(cudaMemcpyAsync(d.stage_dn_d[bank] + (size_t) i * (size_t) l.dn_stride,
+                                                 l.dn_ram_parts[0] + rslot * (size_t) l.dn_stride, (size_t) l.dn_stride,
+                                                 cudaMemcpyHostToDevice, d.copy_h2d_stream));
+                        }
                     } else {
-                        for (int i = 0; i < bc; ++i) { copy_one(i); }
+                        const auto tb0 = std::chrono::steady_clock::now();
+                        if (n_cpu_u == 0 && bc >= 2 && !moe_cpu_pool_ptrs_.empty() && moe_cpu_pool_ptrs_[0] != nullptr) {
+                            moe_cpu_pool_ptrs_[0]->parallel_for((int64_t) bc, [&](int64_t i0, int64_t i1) {
+                                for (int64_t i = i0; i < i1; ++i) { copy_one((int) i); }
+                            }, 1);
+                        } else {
+                            for (int i = 0; i < bc; ++i) { copy_one(i); }
+                        }
+                        pf_stats_.bounce_us += us_since(tb0);
+                        NCCK(cudaMemcpyAsync(d.stage_up_d[bank], h_stage_up_[bank], (size_t) bc * (size_t) l.up_stride,
+                                             cudaMemcpyHostToDevice, d.copy_h2d_stream));
+                        NCCK(cudaMemcpyAsync(d.stage_dn_d[bank], h_stage_dn_[bank], (size_t) bc * (size_t) l.dn_stride,
+                                             cudaMemcpyHostToDevice, d.copy_h2d_stream));
                     }
-                    pf_stats_.bounce_us += us_since(tb0);
                     const int base_p = moe_stage_off_[(size_t) b];
                     for (int i = 0; i < bc; ++i) { h_stage_meta_[bank][i] = i; }
                     for (int i = 0; i <= bc; ++i) { h_stage_meta_[bank][kOffPos + i] = moe_stage_off_[(size_t) (b + i)] - base_p; }
                     h_stage_meta_[bank][kNuniqPos] = bc;
 
-                    NCCK(cudaMemcpyAsync(d.stage_up_d[bank], h_stage_up_[bank], (size_t) bc * (size_t) l.up_stride,
-                                         cudaMemcpyHostToDevice, d.copy_h2d_stream));
-                    NCCK(cudaMemcpyAsync(d.stage_dn_d[bank], h_stage_dn_[bank], (size_t) bc * (size_t) l.dn_stride,
-                                         cudaMemcpyHostToDevice, d.copy_h2d_stream));
                     NCCK(cudaMemcpyAsync(d.stage_meta_d[bank], h_stage_meta_[bank], kMetaInts * sizeof(int32_t),
                                          cudaMemcpyHostToDevice, d.copy_h2d_stream));
                     NCCK(cudaEventRecord(d.ev_stage_h2d[bank], d.copy_h2d_stream));
