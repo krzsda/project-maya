@@ -22334,6 +22334,24 @@ class cuda_backend final : public backend {
                     has_prepped_bf16(w, w.onorm, T, (int) GdpV_), st);
     }
 
+#if defined(MAYA_USE_HIP)
+    // Up and down projection of n MXFP4 experts with the wide WMMA kernels. Each output sums the same products in
+    // the same order as in the 64x32 kernels, so results are bit-identical.
+    void launch_moe_mxfp4_wide(const uint8_t * up, const uint8_t * const * up_tbl, uint64_t up_stride,
+                               const uint8_t * dn, const uint8_t * const * dn_tbl, uint64_t dn_stride,
+                               const int32_t * eids, const int32_t * off, const int32_t * pairs, const int32_t * n_uniq,
+                               int n, const Workspace & w, cudaStream_t st) {
+        const short * lat    = reinterpret_cast<const short *>(w.x16);
+        short *       exp_up = reinterpret_cast<short *>(w.exp_up);
+        moe_mxfp4_grouped_wmma_128x64_k64_kernel<true><<<dim3((unsigned) grid_for((int) Fx_, 128), (unsigned) n, 1u), 256, 0, st>>>(
+            up, up_tbl, up_stride, (int) L_, (int) Fx_, (int) k_, eids, off, pairs, n_uniq, nullptr, lat, exp_up, nullptr);
+        NCCK(cudaGetLastError());
+        moe_mxfp4_grouped_wmma_64x128_k64_kernel<false><<<dim3((unsigned) grid_for((int) L_, 64), (unsigned) n, 1u), 256, 0, st>>>(
+            dn, dn_tbl, dn_stride, (int) Fx_, (int) L_, (int) k_, eids, off, pairs, n_uniq, w.router_wts, exp_up, nullptr, w.buf_a);
+        NCCK(cudaGetLastError());
+    }
+#endif
+
     void launch_moe_experts_core(const DevMat & up_m, const DevMat & dn_m,
                                  const uint8_t * const * up_tbl, const uint8_t * const * dn_tbl,
                                  Workspace & w, const float * latent_d, const int32_t * ids_d,
@@ -23935,6 +23953,9 @@ class cuda_backend final : public backend {
                 w.x16_bf16_src = nullptr;
                 NCCK(cudaGetLastError());
             }
+            static const bool no_moe_64x64_cm = (env_flag("MAYA_NC_NO_MOE_64X64") == 1);
+            const bool hip_cm_wide = hip_cm_up_k64 && !no_moe_64x64_cm && T >= 512 && (Fx_ % 64) == 0 &&
+                                     l.ffn_up_exps.type == T_MXFP4 && l.ffn_down_exps.type == T_MXFP4;
 #endif
             if (n_gpu_u > 0) {
                 NCCK(cudaMemcpyAsync(w.moe_uniq_eids, h_vram_uniq_, (size_t) n_gpu_u * sizeof(int32_t),
@@ -23989,7 +24010,11 @@ class cuda_backend final : public backend {
                     }
                 } else
 #elif defined(MAYA_USE_HIP)
-                if (w.has_wmma && moe_wmma_enabled_ && T >= 9 && (L_ % 256) == 0 && (Fx_ % 256) == 0 &&
+                if (hip_cm_wide) {
+                    launch_moe_mxfp4_wide(l.ffn_up_exps.d, l.up_table_d, l.ffn_up_exps.expert_stride,
+                                          l.ffn_down_exps.d, l.dn_table_d, l.ffn_down_exps.expert_stride,
+                                          w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, n_gpu_u, w, st);
+                } else if (w.has_wmma && moe_wmma_enabled_ && T >= 9 && (L_ % 256) == 0 && (Fx_ % 256) == 0 &&
                     (l.ffn_up_exps.type == T_MXFP4 || iq_gpu_wmma_supported(l.ffn_up_exps.type)) &&
                     (l.ffn_down_exps.type == T_MXFP4 || iq_gpu_wmma_supported(l.ffn_down_exps.type))) {
                     short * exp_up_bf16 = reinterpret_cast<short *>(w.exp_up);
@@ -24152,43 +24177,49 @@ class cuda_backend final : public backend {
 
                     NCCK(cudaStreamWaitEvent(st, d.ev_stage_h2d[bank], 0));
 #if defined(MAYA_USE_HIP)
-                    short * exp_up_bf16 = reinterpret_cast<short *>(w.exp_up);
-                    if (l.ffn_up_exps.type == T_MXFP4) {
-                        if (hip_cm_up_k64) {
-                            moe_up_mxfp4_grouped_wmma_64x32_k64_kernel<<<dim3((unsigned) grid_for((int) Fx_, 64), (unsigned) bc, 1u), 256, 0, st>>>(
-                                d.stage_up_d[bank], nullptr, l.up_stride, (int) L_, (int) Fx_, (int) k_,
-                                d.stage_meta_d, meta_w, w.moe_sorted_pairs + g_tot + base_p,
-                                meta_w + sb + 1, reinterpret_cast<const short *>(w.x16), exp_up_bf16);
-                        } else {
-                            moe_up_mxfp4_grouped_wmma_kernel<<<dim3((unsigned) grid_for((int) Fx_, 64), (unsigned) bc, 1u), 128, 0, st>>>(
-                                d.stage_up_d[bank], nullptr, l.up_stride, (int) L_, (int) Fx_, (int) k_,
-                                d.stage_meta_d, meta_w, w.moe_sorted_pairs + g_tot + base_p,
-                                meta_w + sb + 1, w.latent, nullptr, exp_up_bf16);
-                        }
-                        NCCK(cudaGetLastError());
+                    if (hip_cm_wide) {
+                        launch_moe_mxfp4_wide(d.stage_up_d[bank], nullptr, l.up_stride, d.stage_dn_d[bank], nullptr, l.dn_stride,
+                                              d.stage_meta_d, meta_w, w.moe_sorted_pairs + g_tot + base_p, meta_w + sb + 1,
+                                              bc, w, st);
                     } else {
-                        iq_gpu_launch_moe_up_grouped_wmma(
-                            l.ffn_up_exps.type, d.stage_up_d[bank], nullptr, l.up_stride, (int) L_, (int) Fx_, (int) k_, bc,
-                            d.stage_meta_d, meta_w, w.moe_sorted_pairs + g_tot + base_p,
-                            meta_w + sb + 1, w.latent, hip_cm_up_k64 ? reinterpret_cast<const short *>(w.x16) : nullptr, exp_up_bf16, st);
-                    }
-                    if (l.ffn_down_exps.type == T_MXFP4) {
-                        if (T >= 128 && (Fx_ % 64) == 0) {
-                            moe_down_slot_mxfp4_grouped_wmma_64x32_k64_kernel<<<dim3((unsigned) grid_for((int) L_, 64), (unsigned) bc, 1u), 256, 0, st>>>(
-                                d.stage_dn_d[bank], nullptr, l.dn_stride, (int) Fx_, (int) L_,
-                                d.stage_meta_d, meta_w, w.moe_sorted_pairs + g_tot + base_p,
-                                meta_w + sb + 1, w.router_wts, exp_up_bf16, w.buf_a);
+                        short * exp_up_bf16 = reinterpret_cast<short *>(w.exp_up);
+                        if (l.ffn_up_exps.type == T_MXFP4) {
+                            if (hip_cm_up_k64) {
+                                moe_up_mxfp4_grouped_wmma_64x32_k64_kernel<<<dim3((unsigned) grid_for((int) Fx_, 64), (unsigned) bc, 1u), 256, 0, st>>>(
+                                    d.stage_up_d[bank], nullptr, l.up_stride, (int) L_, (int) Fx_, (int) k_,
+                                    d.stage_meta_d, meta_w, w.moe_sorted_pairs + g_tot + base_p,
+                                    meta_w + sb + 1, reinterpret_cast<const short *>(w.x16), exp_up_bf16);
+                            } else {
+                                moe_up_mxfp4_grouped_wmma_kernel<<<dim3((unsigned) grid_for((int) Fx_, 64), (unsigned) bc, 1u), 128, 0, st>>>(
+                                    d.stage_up_d[bank], nullptr, l.up_stride, (int) L_, (int) Fx_, (int) k_,
+                                    d.stage_meta_d, meta_w, w.moe_sorted_pairs + g_tot + base_p,
+                                    meta_w + sb + 1, w.latent, nullptr, exp_up_bf16);
+                            }
+                            NCCK(cudaGetLastError());
                         } else {
-                            moe_down_slot_mxfp4_grouped_wmma_kernel<<<dim3((unsigned) grid_for((int) L_, 64), (unsigned) bc, 1u), 128, 0, st>>>(
-                                d.stage_dn_d[bank], nullptr, l.dn_stride, (int) Fx_, (int) L_,
+                            iq_gpu_launch_moe_up_grouped_wmma(
+                                l.ffn_up_exps.type, d.stage_up_d[bank], nullptr, l.up_stride, (int) L_, (int) Fx_, (int) k_, bc,
                                 d.stage_meta_d, meta_w, w.moe_sorted_pairs + g_tot + base_p,
-                                meta_w + sb + 1, w.router_wts, exp_up_bf16, w.buf_a);
+                                meta_w + sb + 1, w.latent, hip_cm_up_k64 ? reinterpret_cast<const short *>(w.x16) : nullptr, exp_up_bf16, st);
                         }
-                    } else {
-                        iq_gpu_launch_moe_down_grouped_wmma(
-                            l.ffn_down_exps.type, d.stage_dn_d[bank], nullptr, l.dn_stride, (int) Fx_, (int) L_, bc,
-                            d.stage_meta_d, meta_w, w.moe_sorted_pairs + g_tot + base_p,
-                            meta_w + sb + 1, w.router_wts, exp_up_bf16, w.buf_a, st);
+                        if (l.ffn_down_exps.type == T_MXFP4) {
+                            if (T >= 128 && (Fx_ % 64) == 0) {
+                                moe_down_slot_mxfp4_grouped_wmma_64x32_k64_kernel<<<dim3((unsigned) grid_for((int) L_, 64), (unsigned) bc, 1u), 256, 0, st>>>(
+                                    d.stage_dn_d[bank], nullptr, l.dn_stride, (int) Fx_, (int) L_,
+                                    d.stage_meta_d, meta_w, w.moe_sorted_pairs + g_tot + base_p,
+                                    meta_w + sb + 1, w.router_wts, exp_up_bf16, w.buf_a);
+                            } else {
+                                moe_down_slot_mxfp4_grouped_wmma_kernel<<<dim3((unsigned) grid_for((int) L_, 64), (unsigned) bc, 1u), 128, 0, st>>>(
+                                    d.stage_dn_d[bank], nullptr, l.dn_stride, (int) Fx_, (int) L_,
+                                    d.stage_meta_d, meta_w, w.moe_sorted_pairs + g_tot + base_p,
+                                    meta_w + sb + 1, w.router_wts, exp_up_bf16, w.buf_a);
+                            }
+                        } else {
+                            iq_gpu_launch_moe_down_grouped_wmma(
+                                l.ffn_down_exps.type, d.stage_dn_d[bank], nullptr, l.dn_stride, (int) Fx_, (int) L_, bc,
+                                d.stage_meta_d, meta_w, w.moe_sorted_pairs + g_tot + base_p,
+                                meta_w + sb + 1, w.router_wts, exp_up_bf16, w.buf_a, st);
+                        }
                     }
 #else
                     __half * exp_up_h = reinterpret_cast<__half *>(w.exp_up);
