@@ -18594,6 +18594,9 @@ struct DevMat {
 
 struct Workspace {
     bool    has_wmma = false;
+#if defined(MAYA_USE_HIP)
+    bool    rdna4_prefill = false;  // prompt-reading paths measured only on RDNA 4 (MAYA_NC_RDNA4_PREFILL)
+#endif
     bool    integrated = false;
     int     n_sm = 1;
     bool    x16_is_bf16 = false;
@@ -19388,6 +19391,10 @@ class cuda_backend final : public backend {
                      arch.rfind("gfx1152", 0) == 0 || arch.rfind("gfx1200", 0) == 0 ||
                      arch.rfind("gfx1201", 0) == 0);
                 devs_[i].has_wmma = arch_wmma && (no_wmma_env != 1);
+                // Unset: on for RDNA 4, off for every other card. 1 turns the paths on for any card with WMMA.
+                const int rdna4_env = env_flag("MAYA_NC_RDNA4_PREFILL");
+                devs_[i].ws.rdna4_prefill = devs_[i].has_wmma &&
+                    (rdna4_env == 1 || (rdna4_env != 0 && arch.rfind("gfx120", 0) == 0));
             }
 #else
             devs_[i].has_wmma = false;

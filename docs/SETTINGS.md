@@ -3410,6 +3410,13 @@ usual run-to-run differences. Try `0` if your CPU lane decodes slowly: on a 14-c
 Maya-M from 47.3 to 50.4 tok/s. Prefill is unchanged: prompts route to more than 64 distinct experts per layer, and
 those already take the two-pass path.
 
+## NemoChonk Nano: prompt reading on RDNA 4 (`MAYA_NC_RDNA4_PREFILL`)
+
+The prompt-reading paths below were measured on a Radeon AI PRO R9700 only, so other cards keep the code they had.
+NVIDIA and Intel builds don't contain them.
+
+- `MAYA_NC_RDNA4_PREFILL` (default: on for `gfx1200` and `gfx1201`, off for every other card): `0` turns the paths off. `1` turns them on for any AMD card with matrix cores, to measure them there.
+
 ## NemoChonk Nano: session parking (`MAYA_NC_SLOT_KEEP`)
 
 When serving with `--parallel 1` (or switching conversations on a slot), setting `MAYA_NC_SLOT_KEEP=1` parks the
