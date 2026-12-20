@@ -3416,6 +3416,7 @@ The prompt-reading paths below were measured on a Radeon AI PRO R9700 only, so o
 NVIDIA and Intel builds don't contain them.
 
 - `MAYA_NC_RDNA4_PREFILL` (default: on for `gfx1200` and `gfx1201`, off for every other card): `0` turns the paths off. `1` turns them on for any AMD card with matrix cores, to measure them there.
+- `MAYA_NC_RAM_PIN_GB` (default `40`, RDNA 4 with one NUMA node): GiB of RAM experts that are page-locked, so prompt reading copies them to the card without a staging copy. `0` keeps the staging copy.
 
 ## NemoChonk Nano: session parking (`MAYA_NC_SLOT_KEEP`)
 
